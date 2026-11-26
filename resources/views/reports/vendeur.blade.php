@@ -16,6 +16,7 @@
     </style>
 </head>
 <body>
+    <img src="data:image/jpeg;base64,{{ base64_encode(file_get_contents(public_path('mukingi-logo.jpg'))) }}" alt="Mukingi Accessories and Phones" style="display:block;width:150px;margin:0 auto 12px">
     <h1>{{ $title }}</h1>
     <div class="meta">
         @if ($clientName)

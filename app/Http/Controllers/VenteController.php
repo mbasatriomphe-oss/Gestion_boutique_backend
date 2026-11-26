@@ -11,6 +11,8 @@ use App\Models\mouvements_stock_fifos;
 use App\Models\produits;
 use App\Models\transactions_caisses;
 use App\Models\User;
+use App\Models\RecuDette;
+use Illuminate\Support\Str;
 use App\Models\vendeurs;
 use App\Notifications\CrudActionNotification;
 use App\Notifications\StockInsuffisantNotification;
@@ -492,7 +494,7 @@ class VenteController extends ApiCrudController
         int $referenceId,
         string $description,
         ?int $createdBy = null,
-    ): void {
+    ): transactions_caisses {
         $caisse = caisse::query()
             ->where('id_devise', $deviseId)
             ->lockForUpdate()
@@ -515,7 +517,7 @@ class VenteController extends ApiCrudController
 
         $caisse->update(['solde' => $this->formatDecimal($soldeApres)]);
 
-        transactions_caisses::create([
+        return transactions_caisses::create([
             'id_caisse' => $caisse->getKey(),
             'type' => $type,
             'montant' => $this->formatDecimal($montantDecimal),
@@ -673,6 +675,7 @@ class VenteController extends ApiCrudController
         }
 
         $rules = [
+            'recu_id' => 'sometimes|uuid',
             'paiements' => 'required|array|min:1',
             'paiements.*.devise_id' => 'required|integer|exists:devises,id',
             'paiements.*.montant' => 'required|numeric|min:0.01',
@@ -681,13 +684,26 @@ class VenteController extends ApiCrudController
         $validated = $request->validate($rules);
 
         $payments = $validated['paiements'];
+        $receiptId = strtolower($validated['recu_id'] ?? (string) Str::uuid());
+        $actorType = $user instanceof vendeurs ? 'vendeur' : 'utilisateur';
 
         try {
-            $updated = DB::transaction(function () use ($id, $payments) {
+            [$updated, $receipt, $created] = DB::transaction(function () use ($id, $payments, $receiptId, $actorType, $user) {
                 $vente = ventes::query()
-                    ->with('lignes')
+                    ->with(['lignes', 'client', 'deviseVente'])
                     ->lockForUpdate()
                     ->findOrFail($id);
+
+                $relations = ['client', 'vendeur', 'deviseVente', 'lignes.produit', 'lignes.unite', 'lignes.devise', 'transactionsCaisses.caisse.devise'];
+                $receipt = RecuDette::find($receiptId);
+                if ($receipt) {
+                    if ((int) $receipt->vente_id !== $id || $receipt->encaisseur_type !== $actorType
+                        || (int) $receipt->encaisseur_id !== (int) $user->getKey()) {
+                        throw new \RuntimeException('Ce numéro de reçu est déjà utilisé.');
+                    }
+
+                    return [$vente->load($relations), $receipt, false];
+                }
 
                 if ((float) $vente->reste_a_payer <= 0) {
                     throw new \RuntimeException('Cette vente ne présente aucun solde à payer.');
@@ -721,16 +737,38 @@ class VenteController extends ApiCrudController
                     throw new \RuntimeException('Le montant versé dépasse le solde restant de cette vente.');
                 }
 
+                $entries = [];
                 foreach ($payments as $payment) {
-                    $this->recordCashMovement(
+                    $entry = $this->recordCashMovement(
                         (int) $payment['devise_id'],
                         'entree',
                         (float) $payment['montant'],
                         'vente',
                         $vente->id,
-                        'Paiement (complément) de la vente #' . $vente->code,
+                        'Règlement de dette ' . strtoupper($receiptId) . ' pour la vente #' . $vente->code,
                     );
+                    $entries[] = [
+                        'id' => $entry->id,
+                        'montant' => $entry->montant,
+                        'devise' => $entry->caisse->devise?->code,
+                    ];
                 }
+
+                $receipt = RecuDette::create([
+                    'id' => $receiptId,
+                    'vente_id' => $vente->id,
+                    'encaisseur_type' => $actorType,
+                    'encaisseur_id' => $user->getKey(),
+                    'details' => [
+                        'vente' => $vente->code,
+                        'client' => trim(implode(' ', array_filter([$vente->client?->nom, $vente->client?->post_nom, $vente->client?->prenom]))),
+                        'encaisseur' => trim(implode(' ', array_filter([$user->name ?? $user->nom ?? null, $user->prenom ?? null]))) ?: $user->email,
+                        'paiements' => $entries,
+                        'solde_avant' => $vente->reste_a_payer,
+                        'solde_apres' => $summary['reste_a_payer'],
+                        'devise_vente' => $vente->deviseVente?->code,
+                    ],
+                ]);
 
                 $vente->update([
                     'montant_total' => $summary['montant_total'],
@@ -739,12 +777,14 @@ class VenteController extends ApiCrudController
                     'statut_paiement' => $summary['statut_paiement'],
                 ]);
 
-                return $vente->fresh(['client', 'vendeur', 'deviseVente', 'lignes.produit', 'lignes.unite', 'lignes.devise', 'transactionsCaisses.caisse.devise']);
+                return [$vente->load($relations), $receipt, true];
             });
 
-            $this->notifySaleAction('updated', $updated);
+            if ($created) {
+                $this->notifySaleAction('updated', $updated);
+            }
 
-            return response()->json(['status' => 'success', 'data' => $updated], 200);
+            return response()->json(['status' => 'success', 'data' => $updated, 'recu' => $receipt->document()], 200);
         } catch (QueryException|\RuntimeException $e) {
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
         }
@@ -807,6 +847,16 @@ class VenteController extends ApiCrudController
                         : $soldeActuel->plus($montant);
 
                     $caisse->update(['solde' => $this->formatDecimal($soldeApresAnnulation)]);
+                    if ($transaction->type === 'entree'
+                        && str_starts_with($transaction->description ?? '', RecuDette::LEGACY_DESCRIPTION)) {
+                        RecuDette::create([
+                            'id' => (string) Str::uuid(),
+                            'vente_id' => $vente->id,
+                            'encaisseur_type' => $transaction->created_by ? 'utilisateur' : null,
+                            'encaisseur_id' => $transaction->created_by,
+                            'details' => RecuDette::legacyDetails($transaction),
+                        ]);
+                    }
                     $transaction->delete();
                 }
 
@@ -822,6 +872,7 @@ class VenteController extends ApiCrudController
                         ->delete();
                 }
 
+                RecuDette::where('vente_id', $vente->id)->update(['annule_le' => now()]);
                 $vente->delete();
 
                 return $vente;

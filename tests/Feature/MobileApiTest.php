@@ -23,7 +23,8 @@ class MobileApiTest extends TestCase
         // Real table migrations, excluding the MySQL-specific triggers and views.
         $patterns = ['0001_01_01_000000*', '2026_05_06*', '2026_05_07*', '2026_05_08*', '2026_05_09*',
             '2026_05_10_061706*', '2026_05_10_091845*', '2026_05_10_104854*', '2026_05_10_145214*',
-            '2026_05_14*', '2026_06_01*', '2026_07_07_000001*', '2026_10_07*', '2026_11_14*', '2026_11_16*'];
+            '2026_05_14*', '2026_06_01*', '2026_07_07_000001*', '2026_10_07*', '2026_11_14*', '2026_11_16*',
+            '2026_11_26_000001*'];
         foreach ($patterns as $pattern) foreach (glob(database_path('migrations/' . $pattern . '.php')) as $file) (require $file)->up();
         Schema::create('produit_unites', function (Blueprint $t) {
             $t->id(); $t->foreignId('id_produit')->constrained('produits'); $t->foreignId('id_unite')->constrained('unites');
@@ -57,6 +58,127 @@ class MobileApiTest extends TestCase
         $seller = new vendeurs(['nom' => 'Vendeur', 'prenom' => 'Test', 'code' => 'V-20', 'email' => 'seller@example.test', 'password' => Hash::make('password')]);
         $seller->id = 20; $seller->save(); Sanctum::actingAs($seller);
         return $seller;
+    }
+
+    public function test_profit_reports_reconcile_fifo_currency_and_returns(): void
+    {
+        $admin = $this->admin();
+        $usd = $this->postCurrencyForProfitTest('USD');
+        $cdf = $this->postCurrencyForProfitTest('CDF');
+        $unit = $this->postJson('/api/unites', ['nom' => 'Pièce', 'symbole' => 'pc'])->assertCreated()->json('data.id');
+        $category = $this->postJson('/api/categories', ['nom' => 'Test FIFO'])->assertCreated()->json('data.id');
+        $product = $this->postJson('/api/produits', [
+            'nom' => 'Produit FIFO', 'unite_id' => $unit, 'categorie_id' => $category,
+            'unite_achat_id' => $unit, 'prix_achat' => 2, 'devise_achat_id' => $usd,
+            'unites_vente' => [['id_unite' => $unit, 'facteur' => 1, 'prix' => 8, 'id_devise' => $usd]],
+        ])->assertCreated()->json('data.id');
+        $seller = $this->seller();
+        // Use an elevated session again for reading the administration reports.
+        Sanctum::actingAs(User::where('email', 'admin@example.test')->firstOrFail());
+        $client = DB::table('clients')->insertGetId(['nom' => 'Client FIFO']);
+        $sale = DB::table('ventes')->insertGetId([
+            'code' => 'VENTE-FIFO', 'date' => '2026-11-01', 'id_vendeur' => $seller->id,
+            'id_client' => $client, 'devise_vente_id' => $usd,
+        ]);
+        $line = DB::table('ligne_ventes')->insertGetId([
+            'id_vente' => $sale, 'id_produit' => $product, 'quantite' => 1, 'prix_vente' => 8,
+            'id_devise' => $usd, 'facteur_conversion' => 3, 'quantite_stock' => 3,
+        ]);
+        $makeLot = function (string $code, int $currency, string $cost) use ($product): int {
+            return DB::table('lots')->insertGetId([
+                'numero_lot' => $code, 'id_produit' => $product, 'id_devise' => $currency,
+                'quantite_initial' => 10, 'prix_unitaire_stock' => $cost, 'date_reception' => '2026-10-01',
+            ]);
+        };
+        $first = $makeLot('USD-FIFO', $usd, '2.10');
+        $second = $makeLot('CDF-FIFO', $cdf, '600');
+        $makeLot('LOT-NON-VENDU', $usd, '100');
+        $move = function (int $lot, int $quantity, string $type, array $reference): int {
+            return DB::table('mouvements_stock_fifos')->insertGetId([
+                'id_lot' => $lot, 'type_mouvement' => $type, 'quantite' => $quantity,
+                'quantite_restante_avant' => 10, 'quantite_restante_apres' => 10 - $quantity,
+                'date_mouvement' => '2026-11-01', ...$reference,
+            ]);
+        };
+        $move($first, 2, 'sortie', ['id_ligne_vente' => $line]);
+        $lastMovement = $move($second, 1, 'sortie', ['id_ligne_vente' => $line]);
+        $rate = DB::table('taux')->insertGetId([
+            'devise_source' => $usd, 'devise_but' => $cdf, 'valeur' => 300,
+            'date_effet' => '2026-10-01', 'statut' => 'inactif',
+        ]);
+        DB::table('taux')->insert([
+            'devise_source' => $usd, 'devise_but' => $cdf, 'valeur' => 400,
+            'date_effet' => '2026-11-02', 'statut' => 'actif',
+        ]);
+        $return = DB::table('retours')->insertGetId([
+            'code' => 'RETOUR-FIFO', 'date_retour' => '2026-11-03', 'id_vente' => $sale,
+            'id_client' => $client, 'id_vendeur' => $seller->id,
+        ]);
+        $returnLine = DB::table('ligne_retours')->insertGetId([
+            'id_retour' => $return, 'id_produit' => $product, 'id_ligne_vente' => $line, 'id_lot' => $second,
+            'quantite_retournee' => 1, 'prix_vente_original' => 8, 'prix_remboursement' => 3,
+            'prix_unitaire_lot' => 600, 'id_devise' => $usd, 'reintegre_stock' => true,
+        ]);
+        $move($second, 1, 'retour', ['id_ligne_retour' => $returnLine]);
+
+        $this->getJson('/api/rapports/benefice-periode?start=2026-11-01&end=2026-11-03')
+            ->assertOk()->assertJsonPath('data.0.benefice_total', '-1.00000000')
+            ->assertJsonPath('data.1.cout_fifo', '6.20000000')
+            ->assertJsonPath('data.1.benefice_total', '1.80000000')
+            ->assertJsonPath('totaux.0.benefice_total', '0.80000000');
+        $this->getJson('/api/rapports/benefice-produit?start=2026-11-03&end=2026-11-03')
+            ->assertOk()->assertJsonPath('data.0.chiffre_affaires', '-3.00000000')
+            ->assertJsonPath('data.0.cout_fifo', '-2.00000000');
+        $this->getJson('/api/rapports/benefice-produit?devise_code=CDF&end=2026-11-01')
+            ->assertOk()->assertJsonPath('data.0.chiffre_affaires', '2400.00000000')
+            ->assertJsonPath('data.0.benefice_total', '540.00000000');
+        $this->getJson('/api/rapports/vendeur/export?type=benefices&format=json')
+            ->assertOk()->assertJsonPath('rows.0.5', '0.80000000');
+
+        $supplier = $this->postJson('/api/fournisseurs', [
+            'nom' => 'Fournisseur FIFO', 'adresse' => 'Rue test', 'ville' => 'Lubumbashi',
+            'pays' => 'RDC', 'contact' => '+243000000000',
+        ])->assertCreated()->json('data.id');
+        $purchase = DB::table('approvisionnements')->insertGetId([
+            'code' => 'ACHAT-FIFO', 'date' => '2026-10-01', 'id_user' => $admin->id, 'id_fournisseur' => $supplier,
+        ]);
+        $purchaseLine = DB::table('ligne_approvisionnements')->insertGetId([
+            'id_approvisionnement' => $purchase, 'id_produit' => $product, 'id_devise' => $usd,
+            'quantite' => 1, 'prix_unitaire' => '6.31', 'facteur_conversion' => 3,
+            'prix_unitaire_stock' => '2.10333333',
+        ]);
+        DB::table('lots')->where('id', $first)->update([
+            'id_approvisionnement' => $purchase, 'id_ligne_approvisionnement' => $purchaseLine,
+            'prix_unitaire_stock' => '2.10333333',
+        ]);
+        $otherLine = DB::table('ligne_ventes')->insertGetId([
+            'id_vente' => $sale, 'id_produit' => $product, 'quantite' => 1, 'prix_vente' => 700,
+            'id_devise' => $cdf, 'facteur_conversion' => 1, 'quantite_stock' => 1,
+        ]);
+        $move($second, 1, 'sortie', ['id_ligne_vente' => $otherLine]);
+
+        $this->getJson('/api/rapports/benefice-periode?start=2026-11-01&end=2026-11-01')
+            ->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.devise_code', 'USD')
+            ->assertJsonPath('data.0.cout_fifo', '6.20666667')
+            ->assertJsonPath('data.1.devise_code', 'CDF')
+            ->assertJsonPath('data.1.benefice_total', '100.00000000');
+        $this->getJson('/api/rapports/marge-produit?end=2026-11-01')
+            ->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.devise_code', 'USD');
+
+        DB::table('taux')->where('id', $rate)->delete();
+        $this->getJson('/api/rapports/benefice-periode')->assertUnprocessable()->assertJsonValidationErrors('benefice');
+        $makeRate = ['devise_source' => $usd, 'devise_but' => $cdf, 'valeur' => 300, 'date_effet' => '2026-10-01'];
+        DB::table('taux')->insert($makeRate);
+        DB::table('mouvements_stock_fifos')->where('id', $lastMovement)->delete();
+        $this->getJson('/api/rapports/benefice-periode')->assertUnprocessable()->assertJsonValidationErrors('benefice');
+    }
+
+    private function postCurrencyForProfitTest(string $code): int
+    {
+        return $this->postJson('/api/devises', ['code' => $code, 'nom' => $code, 'symbole' => $code])
+            ->assertCreated()->json('data.id');
     }
 
     public function test_organizations_persist_and_validate_input(): void
@@ -273,15 +395,38 @@ class MobileApiTest extends TestCase
         $payload['id_client'] = $client;
         $creditId = $this->postJson('/api/ventes', $payload)->assertCreated()->json('data.id');
         $this->putJson('/api/ventes/'.$creditId, ['id_client' => $counter])->assertUnprocessable()->assertJsonValidationErrors('id_client');
-        $this->postJson('/api/ventes/' . $creditId . '/paiements', ['paiements' => [['devise_id' => $usd, 'montant' => 4]]])->assertOk();
+        $partialPayment = [
+            'recu_id' => (string) \Illuminate\Support\Str::uuid(),
+            'paiements' => [['devise_id' => $usd, 'montant' => 4]],
+        ];
+        $paymentUrl = '/api/ventes/' . $creditId . '/paiements';
+        $receipt = $this->postJson($paymentUrl, $partialPayment)->assertOk()->json('recu');
+        $this->assertEquals(10, $receipt['solde_avant']);
+        $this->assertEquals(6, $receipt['solde_apres']);
+        $this->assertEquals(4, $receipt['paiements'][0]['montant']);
+        $this->postJson($paymentUrl, $partialPayment)->assertOk()->assertJsonPath('recu', $receipt);
         $this->assertEquals(6, (float) DB::table('ventes')->where('id', $creditId)->value('reste_a_payer'));
-        $this->postJson('/api/ventes/' . $creditId . '/paiements', ['paiements' => [['devise_id' => $usd, 'montant' => 6]]])->assertOk();
+        $finalReceipt = $this->postJson($paymentUrl, ['paiements' => [['devise_id' => $usd, 'montant' => 6]]])
+            ->assertOk()->json('recu');
         $this->assertEquals(0, (float) DB::table('ventes')->where('id', $creditId)->value('reste_a_payer'));
         $this->assertEquals(10, (float) DB::table('caisses')->where('id_devise', $usd)->value('solde'));
+        $this->assertEquals(0, $finalReceipt['solde_apres']);
+
+        // Simulate an installment recorded by a version predating persistent receipts.
+        $entryId = $finalReceipt['paiements'][0]['id'];
+        DB::table('recus_dettes')->where('id', strtolower(substr($finalReceipt['numero'], 3)))->delete();
+        DB::table('transactions_caisses')->where('id', $entryId)
+            ->update(['description' => 'Paiement (complément) de la vente #' . $finalReceipt['vente']]);
         $this->getJson('/api/ventes/' . $creditId)->assertOk()->assertJsonPath('data.lignes.0.produit.nom', 'Produit test');
         DB::table('ventes')->where('id', $creditId)->update(['created_at' => now()->subHours(100)]);
         Sanctum::actingAs(User::where('role', 'admin')->firstOrFail());
+        $history = $this->getJson('/api/rapports/credits')->assertOk()->json('data.reglements');
+        $this->assertContains($receipt['numero'], array_column($history, 'numero'));
+        $this->assertContains('RD-C' . $entryId, array_column($history, 'numero'));
         $this->deleteJson('/api/ventes/' . $creditId)->assertOk();
+        $history = $this->getJson('/api/rapports/credits')->assertOk()->json('data.reglements');
+        $this->assertNotNull(collect($history)->firstWhere('numero', $receipt['numero'])['annule_le']);
+        $this->assertNotNull(collect($history)->firstWhere('numero', 'RD-C' . $entryId)['annule_le']);
         $this->assertEquals(10, (float) DB::table('v_stock_disponible')->where('id', $product)->value('stock_actuel'));
         $this->assertEquals(0, (float) DB::table('caisses')->where('id_devise', $usd)->value('solde'));
         $this->assertDatabaseMissing('transactions_caisses', ['reference_type' => 'vente', 'reference_id' => $creditId]);

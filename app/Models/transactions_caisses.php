@@ -38,4 +38,9 @@ class transactions_caisses extends Model
     {
         return $this->belongsTo(User::class, 'created_by');
     }
+
+    public function vente()
+    {
+        return $this->belongsTo(ventes::class, 'reference_id');
+    }
 }

@@ -20,6 +20,11 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // The single-worker development server must recover when remote MySQL stops responding.
+        if (PHP_SAPI === 'cli-server' && $this->app->environment('local') && extension_loaded('mysqlnd')) {
+            ini_set('mysqlnd.net_read_timeout', '10');
+        }
+
         // TiDB has no SQL triggers. Stock entries and sales already run in the
         // controllers; retain the remaining currency, purchase and return effects.
         \App\Models\devise::created(function ($currency): void {

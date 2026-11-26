@@ -2,7 +2,7 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\taux as Taux;
+use App\Services\ProfitReport;
 use App\Models\ventes;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
@@ -26,41 +26,7 @@ class VendeurReportController extends Controller
             abort(403, 'Le rapport des bénéfices est réservé à l’administration.');
         }
 
-        $sales = ventes::query()
-            ->with([
-                'client',
-                'vendeur',
-                'deviseVente',
-                'lignes.produit.unite',
-                'lignes.unite',
-                'lignes.devise',
-                'lignes.mouvementsStock.lot.devise',
-                'transactionsCaisses.caisse.devise',
-                'transactionsCaisses.creator',
-            ])
-            ->when($filters['date_debut'] ?? null, fn ($query, $date) => $query->whereDate('date', '>=', $date))
-            ->when($filters['date_fin'] ?? null, fn ($query, $date) => $query->whereDate('date', '<=', $date))
-            ->when($filters['id_client'] ?? null, fn ($query, $id) => $query->where('id_client', $id))
-            ->when(trim($filters['search'] ?? '') !== '', function ($query) use ($filters): void {
-                $search = trim($filters['search']);
-                $query->where(function ($inner) use ($search): void {
-                    $inner->where('code', 'like', '%'.$search.'%')
-                        ->orWhereHas('client', function ($clientQuery) use ($search): void {
-                            $clientQuery->where('nom', 'like', '%'.$search.'%')
-                                ->orWhere('prenom', 'like', '%'.$search.'%')
-                                ->orWhere('post_nom', 'like', '%'.$search.'%');
-                        })
-                        ->orWhereHas('vendeur', function ($sellerQuery) use ($search): void {
-                            $sellerQuery->where('nom', 'like', '%'.$search.'%')
-                                ->orWhere('prenom', 'like', '%'.$search.'%');
-                        });
-                });
-            })
-            ->orderByDesc('date')
-            ->orderByDesc('id')
-            ->get();
-
-        [$title, $headers, $rows] = $this->buildReport($filters['type'], $sales);
+        [$title, $headers, $rows, $sales] = $this->reportData($filters);
         $clientName = $filters['type'] === 'client_sales'
             ? $this->personName($sales->first()?->client ?? \App\Models\clients::query()->find($filters['id_client']))
             : null;
@@ -101,6 +67,66 @@ class VendeurReportController extends Controller
     /**
      * @return array{0:string,1:array<int,string>,2:array<int,array<int,string|int|float|null>>}
      */
+    private function reportData(array $filters): array
+    {
+        $type = $filters['type'];
+        $sales = ventes::query()
+            ->when($filters['id_client'] ?? null, fn ($query, $id) => $query->where('id_client', $id))
+            ->when(trim($filters['search'] ?? '') !== '', function ($query) use ($filters): void {
+                $search = trim($filters['search']);
+                $query->where(function ($inner) use ($search): void {
+                    $inner->where('code', 'like', '%'.$search.'%')
+                        ->orWhereHas('client', function ($clientQuery) use ($search): void {
+                            $clientQuery->where('nom', 'like', '%'.$search.'%')
+                                ->orWhere('prenom', 'like', '%'.$search.'%')
+                                ->orWhere('post_nom', 'like', '%'.$search.'%');
+                        })
+                        ->orWhereHas('vendeur', function ($sellerQuery) use ($search): void {
+                            $sellerQuery->where('nom', 'like', '%'.$search.'%')
+                                ->orWhere('prenom', 'like', '%'.$search.'%');
+                        });
+                });
+            });
+
+        if ($type === 'benefices') {
+            $report = app(ProfitReport::class)->rows(
+                isset($filters['date_debut']) ? \Illuminate\Support\Carbon::parse($filters['date_debut'])->toDateString() : null,
+                isset($filters['date_fin']) ? \Illuminate\Support\Carbon::parse($filters['date_fin'])->toDateString() : null,
+                null,
+                'product',
+                $sales,
+            );
+            $rows = array_map(static fn (array $row) => [
+                $row['produit_nom'],
+                $row['devise_code'],
+                $row['quantite_vendue'],
+                $row['chiffre_affaires'],
+                $row['cout_fifo'],
+                $row['benefice_total'],
+            ], $report['data']);
+
+            return ['Bénéfices bruts par produit', ['Produit', 'Devise', 'Quantité nette (unité de stock)', 'Chiffre d’affaires net', 'Coût FIFO', 'Bénéfice brut'], $rows, collect()];
+        }
+
+        $sales = $sales->with([
+            'client',
+            'vendeur',
+            'deviseVente',
+            'lignes.produit.unite',
+            'lignes.unite',
+            'lignes.devise',
+            'transactionsCaisses.caisse.devise',
+            'transactionsCaisses.creator',
+        ])
+            ->when($filters['date_debut'] ?? null, fn ($query, $date) => $query->whereDate('date', '>=', $date))
+            ->when($filters['date_fin'] ?? null, fn ($query, $date) => $query->whereDate('date', '<=', $date))
+            ->orderByDesc('date')
+            ->orderByDesc('id')
+            ->get();
+
+        return [...$this->buildReport($type, $sales), $sales];
+    }
+
     private function buildReport(string $type, Collection $sales): array
     {
         if ($type === 'client_sales') {
@@ -202,81 +228,6 @@ class VendeurReportController extends Controller
             return ['Encaissements', ['Date', 'Vente', 'Client', 'Enregistré par', 'Devise', 'Type', 'Montant', 'Description'], $rows];
         }
 
-        if ($type === 'benefices') {
-            $groups = [];
-            foreach ($sales as $sale) {
-                foreach ($sale->lignes as $line) {
-                    $currency = $line->devise ?? $sale->deviseVente;
-                    $currencyId = (int) ($line->id_devise ?? $sale->devise_vente_id ?? 0);
-                    $currencyCode = $this->currencyLabel($currency);
-                    $key = $line->id_produit.'|'.$currencyId;
-                    $revenue = (float) $line->quantite * (float) $line->prix_vente;
-                    $cost = 0.0;
-                    $hasCost = false;
-                    $hasIncompleteCost = false;
-
-                    foreach ($line->mouvementsStock as $movement) {
-                        if ($movement->type_mouvement !== 'sortie' || ! $movement->lot) {
-                            continue;
-                        }
-
-                        $hasCost = true;
-                        $lot = $movement->lot;
-                        $lotCurrencyId = (int) ($lot->id_devise ?? 0);
-                        if ($lot->prix_unitaire_stock === null) {
-                            $hasIncompleteCost = true;
-
-                            continue;
-                        }
-                        $unitCost = (float) $lot->prix_unitaire_stock;
-
-                        if ($lotCurrencyId !== $currencyId) {
-                            $rate = $this->resolveRate($lotCurrencyId, $currencyId, (string) $sale->date);
-                            if ($rate === null) {
-                                $hasIncompleteCost = true;
-
-                                continue;
-                            }
-                            $unitCost *= $rate;
-                        }
-
-                        $cost += (float) $movement->quantite * $unitCost;
-                    }
-
-                    $groups[$key] ??= [
-                        $line->produit?->nom ?? 'Produit supprimé',
-                        $currencyCode,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        true,
-                    ];
-                    $groups[$key][2] += (float) $line->quantite;
-                    $groups[$key][3] += $revenue;
-
-                    if (! $hasCost || $hasIncompleteCost) {
-                        $groups[$key][6] = false;
-                    } else {
-                        $groups[$key][4] += $cost;
-                        $groups[$key][5] += $revenue - $cost;
-                    }
-                }
-            }
-
-            $rows = array_map(static function (array $row): array {
-                if (! $row[6]) {
-                    $row[4] = 'Indisponible';
-                    $row[5] = 'Indisponible';
-                }
-                unset($row[6]);
-
-                return $row;
-            }, array_values($groups));
-
-            return ['Bénéfices bruts par produit', ['Produit', 'Devise', 'Quantité vendue', 'Chiffre d’affaires', 'Coût FIFO', 'Bénéfice brut'], $rows];
-        }
-
         if ($type === 'clients') {
             $groups = [];
             foreach ($sales as $sale) {
@@ -371,37 +322,4 @@ class VendeurReportController extends Controller
         return $currency?->symbole ?: $currency?->code ?: '—';
     }
 
-    private function resolveRate(int $sourceDeviseId, int $targetDeviseId, string $date): ?float
-    {
-        if (! $sourceDeviseId || ! $targetDeviseId) {
-            return null;
-        }
-        if ($sourceDeviseId === $targetDeviseId) {
-            return 1.0;
-        }
-
-        $direct = Taux::query()
-            ->where('statut', 'actif')
-            ->where('devise_source', $sourceDeviseId)
-            ->where('devise_but', $targetDeviseId)
-            ->whereDate('date_effet', '<=', $date)
-            ->orderByDesc('date_effet')
-            ->orderByDesc('id')
-            ->value('valeur');
-
-        if ($direct !== null && (float) $direct > 0) {
-            return (float) $direct;
-        }
-
-        $reverse = Taux::query()
-            ->where('statut', 'actif')
-            ->where('devise_source', $targetDeviseId)
-            ->where('devise_but', $sourceDeviseId)
-            ->whereDate('date_effet', '<=', $date)
-            ->orderByDesc('date_effet')
-            ->orderByDesc('id')
-            ->value('valeur');
-
-        return $reverse !== null && (float) $reverse > 0 ? 1 / (float) $reverse : null;
-    }
 }
