@@ -204,6 +204,27 @@ class MobileApiTest extends TestCase
         $this->assertDatabaseHas('vendeurs', ['id' => $seller->id, 'nom' => 'Nouveau nom']);
     }
 
+    public function test_login_detects_the_account_from_email_and_password(): void
+    {
+        $admin = $this->admin();
+        $seller = $this->seller();
+        $seller->update(['email' => $admin->email, 'password' => Hash::make('seller-password')]);
+        \Illuminate\Support\Facades\Auth::forgetGuards();
+
+        $this->postJson('/api/login', ['email' => $admin->email, 'password' => 'password'])
+            ->assertOk()->assertJsonPath('user.role', 'admin');
+        $this->postJson('/api/login', ['email' => $admin->email, 'password' => 'wrong-password'])
+            ->assertUnauthorized();
+        $token = $this->postJson('/api/login', ['email' => $seller->email, 'password' => 'seller-password'])
+            ->assertOk()->assertJsonPath('user.role', 'vendeur')->json('token');
+
+        $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/user')
+            ->assertOk()->assertJsonPath('role', 'vendeur');
+        $this->getJson('/api/organizations')->assertForbidden();
+        $this->assertSame($admin->password, $admin->fresh()->password);
+        $this->assertSame($seller->password, $seller->fresh()->password);
+    }
+
     public function test_seller_can_login_and_use_a_real_bearer_token(): void
     {
         $this->seller();

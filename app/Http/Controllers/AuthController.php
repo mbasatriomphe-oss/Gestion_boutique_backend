@@ -3,9 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\User;
+use App\Models\vendeurs;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
@@ -90,20 +90,26 @@ class AuthController extends Controller
      */
     public function login(Request $request)
     {
-        $request->validate([
+        $credentials = $request->validate([
             'email' => 'required|email',
-            'password' => 'required',
+            'password' => 'required|string',
         ]);
 
         try {
-            if (!Auth::attempt($request->only('email', 'password'))) {
+            $user = User::where('email', $credentials['email'])->first();
+
+            if (!$user || !Hash::check($credentials['password'], $user->getAuthPassword())) {
+                $vendeur = $this->findVendeur($credentials['email'], $credentials['password']);
+
+                if ($vendeur) {
+                    return $this->vendeurLoginResponse($vendeur);
+                }
                 return response()->json([
                     'status' => 'error',
                     'message' => 'Email ou mot de passe incorrect'
                 ], 401);
             }
 
-            $user = User::where('email', $request->email)->firstOrFail();
             $token = $user->createToken('auth_token')->plainTextToken;
 
             return response()->json([
@@ -140,7 +146,7 @@ class AuthController extends Controller
             return response()->json([
                 'status' => 'error',
                 'code' => 'DATABASE_UNAVAILABLE',
-                'message' => 'Base de données momentanément indisponible. Vérifiez la connexion Render vers TiDB Cloud.',
+                'message' => 'Base de données momentanément indisponible.',
             ], 503);
         }
     }
@@ -155,15 +161,27 @@ class AuthController extends Controller
             'password' => 'required|string',
         ]);
 
-        $vendeur = \App\Models\vendeurs::where('email', $request->email)->first();
+        $vendeur = $this->findVendeur($request->email, $request->password);
 
-        if (!$vendeur || !Hash::check($request->password, $vendeur->password)) {
+        if (!$vendeur) {
             return response()->json([
                 'status'  => 'error',
                 'message' => 'Email ou mot de passe vendeur incorrect',
             ], 401);
         }
 
+        return $this->vendeurLoginResponse($vendeur);
+    }
+
+    private function findVendeur(string $email, string $password): ?vendeurs
+    {
+        $vendeur = vendeurs::where('email', $email)->first();
+
+        return $vendeur && Hash::check($password, $vendeur->getAuthPassword()) ? $vendeur : null;
+    }
+
+    private function vendeurLoginResponse(vendeurs $vendeur)
+    {
         $token = $vendeur->createToken('vendeur_auth_token')->plainTextToken;
 
         return response()->json([
