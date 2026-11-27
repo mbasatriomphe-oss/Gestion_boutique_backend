@@ -225,6 +225,28 @@ class MobileApiTest extends TestCase
         $this->assertSame($seller->password, $seller->fresh()->password);
     }
 
+    public function test_login_token_expires_48_hours_after_issue_even_if_used(): void
+    {
+        $this->freezeSecond();
+        $admin = $this->admin();
+        $seller = $this->seller();
+
+        foreach ([$admin, $seller] as $account) {
+            \Illuminate\Support\Facades\Auth::forgetGuards();
+            $token = $this->postJson('/api/login', ['email' => $account->email, 'password' => 'password'])
+                ->assertOk()->json('token');
+
+            $this->travel(47)->hours();
+            \Illuminate\Support\Facades\Auth::forgetGuards();
+            $this->getJson('/api/user', ['Authorization' => 'Bearer ' . $token])->assertOk();
+
+            $this->travel(1)->hour();
+            \Illuminate\Support\Facades\Auth::forgetGuards();
+            $this->getJson('/api/user', ['Authorization' => 'Bearer ' . $token])->assertUnauthorized();
+            $this->travelBack();
+        }
+    }
+
     public function test_seller_can_login_and_use_a_real_bearer_token(): void
     {
         $this->seller();

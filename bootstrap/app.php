@@ -16,7 +16,7 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withSchedule(function (Schedule $schedule): void {
         $schedule->command('notifications:stock-rupture-reminders')->dailyAt('08:00');
         $schedule->command('backup:database-email')
-            ->dailyAt('18:00')
+            ->dailyAt('19:00')
             ->timezone(DatabaseBackupSettings::timezone())
             ->withoutOverlapping();
     })
