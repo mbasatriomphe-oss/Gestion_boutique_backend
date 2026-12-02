@@ -823,6 +823,11 @@ class VenteController extends ApiCrudController
                 }
 
                 $lineIds = $vente->lignes->pluck('id')->all();
+                $lotIds = mouvements_stock_fifos::query()
+                    ->whereIn('id_ligne_vente', $lineIds)
+                    ->pluck('id_lot')->unique()->values();
+                lots::query()->whereIn('id', $lotIds)
+                    ->orderBy('date_reception')->orderBy('id')->lockForUpdate()->get();
                 $cashTransactions = transactions_caisses::query()
                     ->where('reference_type', 'vente')
                     ->where('reference_id', $vente->id)
@@ -842,11 +847,16 @@ class VenteController extends ApiCrudController
 
                     $montant = $this->decimalValue($transaction->montant);
                     $soldeActuel = $this->decimalValue($caisse->solde);
-                    $soldeApresAnnulation = $transaction->type === 'entree'
-                        ? $soldeActuel->minus($montant)
-                        : $soldeActuel->plus($montant);
+                    $ajustement = $transaction->type === 'entree' ? $montant->negated() : $montant;
+                    $caisse->update(['solde' => $this->formatDecimal($soldeActuel->plus($ajustement))]);
 
-                    $caisse->update(['solde' => $this->formatDecimal($soldeApresAnnulation)]);
+                    // Les rapports utilisent les soldes enregistrés sur les mouvements suivants.
+                    $delta = $this->formatDecimal($ajustement);
+                    DB::update(
+                        'UPDATE transactions_caisses SET solde_avant = solde_avant + CAST(? AS DECIMAL(20, 8)), solde_apres = solde_apres + CAST(? AS DECIMAL(20, 8))
+                         WHERE id_caisse = ? AND id > ?',
+                        [$delta, $delta, $caisse->id, $transaction->id],
+                    );
                     if ($transaction->type === 'entree'
                         && str_starts_with($transaction->description ?? '', RecuDette::LEGACY_DESCRIPTION)) {
                         RecuDette::create([
@@ -861,8 +871,6 @@ class VenteController extends ApiCrudController
                 }
 
                 if ($lineIds !== []) {
-                    $lotIds = mouvements_stock_fifos::query()->whereIn('id_ligne_vente', $lineIds)->pluck('id_lot')->unique()->sort()->values();
-                    lots::query()->whereIn('id', $lotIds)->orderBy('id')->lockForUpdate()->get();
                     DB::table('mouvements_stock_fifos')
                         ->whereIn('id_ligne_vente', $lineIds)
                         ->delete();
@@ -876,14 +884,25 @@ class VenteController extends ApiCrudController
                 $vente->delete();
 
                 return $vente;
-            });
+            }, 3);
+        } catch (QueryException $exception) {
+            report($exception);
 
-            $this->notifySaleAction('deleted', $vente);
+            return response()->json([
+                'status' => 'error',
+                'message' => 'L’annulation n’a pas pu être enregistrée. Veuillez réessayer.',
+            ], 500);
         } catch (\RuntimeException $exception) {
             return response()->json([
                 'status' => 'error',
                 'message' => $exception->getMessage(),
             ], 422);
+        }
+
+        try {
+            $this->notifySaleAction('deleted', $vente);
+        } catch (\Throwable $exception) {
+            report($exception);
         }
 
         return response()->json([

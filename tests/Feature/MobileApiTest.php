@@ -421,7 +421,27 @@ class MobileApiTest extends TestCase
         $this->assertEquals(8, (float) DB::table('v_stock_disponible')->where('id', $product)->value('stock_actuel'));
         $this->assertEquals(10, (float) DB::table('caisses')->where('id_devise', $usd)->value('solde'));
         DB::table('ventes')->where('id', $saleId)->update(['created_at' => now()->subHours(23)]);
-        $this->deleteJson('/api/ventes/' . $saleId)->assertOk();
+        $payload['lignes'][0]['quantite'] = 2;
+        $laterSaleId = $this->postJson('/api/ventes', $payload)->assertCreated()->json('data.id');
+
+        $notifications = \Illuminate\Support\Facades\Notification::getFacadeRoot();
+        \Illuminate\Support\Facades\Notification::shouldReceive('send')->once()
+            ->andThrow(new \RuntimeException('Notification indisponible'));
+        try {
+            $this->deleteJson('/api/ventes/' . $saleId)->assertOk();
+        } finally {
+            \Illuminate\Support\Facades\Notification::swap($notifications);
+        }
+
+        $this->assertDatabaseMissing('ventes', ['id' => $saleId]);
+        $this->assertDatabaseHas('ventes', ['id' => $laterSaleId]);
+        $this->assertEquals(8, (float) DB::table('v_stock_disponible')->where('id', $product)->value('stock_actuel'));
+        $this->assertEquals(10, (float) DB::table('caisses')->where('id_devise', $usd)->value('solde'));
+        $laterEntry = DB::table('transactions_caisses')->where('reference_type', 'vente')
+            ->where('reference_id', $laterSaleId)->first();
+        $this->assertEquals(0, (float) $laterEntry->solde_avant);
+        $this->assertEquals(10, (float) $laterEntry->solde_apres);
+        $this->deleteJson('/api/ventes/' . $laterSaleId)->assertOk();
         $this->assertDatabaseCount('ventes', 0);
         $this->assertEquals(10, (float) DB::table('v_stock_disponible')->where('id', $product)->value('stock_actuel'));
         $this->assertEquals(0, (float) DB::table('caisses')->where('id_devise', $usd)->value('solde'));
